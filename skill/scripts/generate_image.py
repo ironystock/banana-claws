@@ -6,6 +6,7 @@ import os
 import pathlib
 import re
 import sys
+import time
 from typing import Any, List
 from urllib.parse import urlparse
 
@@ -119,6 +120,29 @@ def _extract_image_data_url(first: Any) -> str | None:
     return data_url
 
 
+def _submit(headers, payload, retries, delays):
+    """Only repeat a request known not to have started generation."""
+    for attempt in range(retries + 1):
+        delay = 2 ** attempt
+        try:
+            result = requests.post('https://openrouter.ai/api/v1/chat/completions',
+                                   headers=headers, data=json.dumps(payload), timeout=180)
+        except requests.ConnectTimeout:
+            if attempt == retries:
+                raise
+        else:
+            if result.status_code != 429 or attempt == retries:
+                return result
+            wait = result.headers.get('Retry-After')
+            if wait is not None:
+                # Never shorten a server delay. Leave dates and long waits to the operator.
+                if not re.fullmatch(r'[0-9]{1,2}', wait.strip()) or int(wait) > 60:
+                    return result
+                delay = max(delay, int(wait))
+        delays.append(delay)
+        time.sleep(delay)
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument('--prompt', required=True)
@@ -141,6 +165,8 @@ def main() -> int:
     p.add_argument('--max-baseline-mb', type=int, default=10, help='Maximum local baseline file size in MB')
     p.add_argument('--require-workspace-local-baseline', action='store_true', default=True, help='Require local baseline path to be under workspace root')
     p.add_argument('--workspace-root', default='/home/brad/.openclaw/workspace', help='Workspace root used for local baseline path safety')
+    p.add_argument('--retries', type=int, default=0, choices=range(6),
+                   help='Extra attempts after connection timeouts or HTTP 429 only')
     args = p.parse_args()
 
     key = os.getenv('OPENROUTER_API_KEY')
@@ -207,12 +233,24 @@ def main() -> int:
         'Content-Type': 'application/json',
     }
 
-    r = requests.post('https://openrouter.ai/api/v1/chat/completions', headers=headers, data=json.dumps(payload), timeout=180)
-    if r.status_code >= 300:
-        print(f'Generation failed: {r.status_code} {r.text[:500]}', file=sys.stderr)
+    delays = []
+
+    def retry_info():
+        return {'attempts': len(delays) + 1, 'delays_s': delays}
+
+    def failure(message):
+        print(message, file=sys.stderr)
+        if args.output_format == 'json':
+            print(json.dumps({'retry': retry_info()}))
         return 1
 
-    data = r.json()
+    try:
+        r = _submit(headers, payload, args.retries, delays)
+        if r.status_code >= 300:
+            return failure(f'Generation failed: {r.status_code} {r.text[:500]}')
+        data = r.json()
+    except requests.RequestException as exc:
+        return failure(f'Generation failed: {type(exc).__name__}')
 
     if args.save_response_json:
         save_path = pathlib.Path(args.save_response_json)
@@ -221,22 +259,19 @@ def main() -> int:
 
     choices = data.get('choices') or []
     if not choices:
-        print('No choices returned', file=sys.stderr)
-        return 1
+        return failure('No choices returned')
 
     msg = (choices[0] or {}).get('message') or {}
     images = msg.get('images') or msg.get('image') or []
     if isinstance(images, dict):
         images = [images]
     if not images:
-        print(f'No images found in response message: keys={list(msg.keys())}', file=sys.stderr)
-        return 1
+        return failure(f'No images found in response message: keys={list(msg.keys())}')
 
     first = images[0]
     data_url = _extract_image_data_url(first)
     if not data_url:
-        print('Unsupported image payload shape', file=sys.stderr)
-        return 1
+        return failure('Unsupported image payload shape')
 
     out = pathlib.Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -245,15 +280,18 @@ def main() -> int:
         b64 = data_url.split('base64,', 1)[1]
         out.write_bytes(base64.b64decode(b64))
     elif data_url.startswith('http://') or data_url.startswith('https://'):
-        img = requests.get(data_url, timeout=180)
-        img.raise_for_status()
+        try:
+            img = requests.get(data_url, timeout=180)
+            img.raise_for_status()
+        except requests.RequestException as exc:
+            return failure(f'Image download failed: {type(exc).__name__}')
         out.write_bytes(img.content)
     else:
-        print('Unknown image URL format', file=sys.stderr)
-        return 1
+        return failure('Unknown image URL format')
 
     result = {
         'out': str(out),
+        'retry': retry_info(),
         'provider_generation_id': data.get('id'),
         'provider_model': data.get('model'),
         'provider_created': data.get('created'),

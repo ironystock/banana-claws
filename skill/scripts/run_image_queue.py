@@ -18,6 +18,8 @@ def main() -> int:
     p.add_argument('--max-jobs', type=int, default=0, help='0 means no limit')
     p.add_argument('--request-id', default='', help='Only process jobs matching this request id')
     p.add_argument('--handoff-mode', choices=['background', 'foreground'], default='foreground')
+    p.add_argument('--retries', type=int, default=0, choices=range(6),
+                   help='Extra generation attempts after connection timeouts or HTTP 429')
     args = p.parse_args()
 
     queue_dir = pathlib.Path(args.queue_dir)
@@ -72,6 +74,8 @@ def main() -> int:
             '--save-response-json',
             str(response_json_path),
         ]
+        if args.retries:
+            cmd.extend(['--retries', str(args.retries)])
         if job.get('image_size'):
             cmd.extend(['--image-size', job['image_size']])
         if job.get('clarify_hints'):
@@ -108,6 +112,8 @@ def main() -> int:
 
         if isinstance(parsed, dict):
             job['generator_result'] = parsed
+            if 'retry' in parsed:
+                job['retry'] = parsed['retry']
             job['provider_generation_id'] = parsed.get('provider_generation_id')
             job['provider_model'] = parsed.get('provider_model')
             job['provider_created'] = parsed.get('provider_created')
