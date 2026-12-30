@@ -154,6 +154,20 @@ python3 skill/scripts/queue_and_return.py ... \
 
 Each result/failed record includes `request_id`, `out`, `exit_code`, stdout/stderr, and persisted provider metadata (including top-level generation id and provider response payload/path) for orchestration and edit/debug workflows.
 
+### Retry limits
+
+Both `generate_image.py` and `run_image_queue.py` accept `--retries 0` (default) through
+`--retries 5`. Start with zero for interactive jobs or try `--retries 2` on a background worker.
+Only connection timeouts and HTTP 429 rejections qualify. Delays double from one second.
+A numeric Retry-After can extend a delay to 60 seconds. Longer or unrecognized values stop
+the worker's retries for that job.
+
+Read timeouts, dropped connections, server errors and failed downloads never trigger another
+generation. Check the provider history before resubmitting a job with an uncertain outcome.
+Inspect `retry.attempts` and `retry.delays_s` in JSON results and failed generation records.
+Run `python tests/test_generation_retries.py` to check the policy offline.
+
+
 Drift diagnostics are also persisted per job (`edit_intent_detected`, `baseline_applied`, `baseline_source`, `baseline_source_kind`, `baseline_resolution_policy`, `rails_applied`, `clarify_hints`) so agents can prove whether baseline rails were actually used.
 
 Messaging behavior note:
